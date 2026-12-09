@@ -1,0 +1,231 @@
+services:
+
+  # =====================================================
+  # KAFKA - CLÚSTER KRAFT DE 3 NODOS (broker + controller)
+  # Listeners:
+  #   PLAINTEXT      (19092) -> red Docker (NiFi, kafka-ui, kafka-init)
+  #   PLAINTEXT_HOST (29092/39092/49092) -> tu máquina (script productor)
+  # =====================================================
+  kafka-1:
+    image: apache/kafka:3.9.0
+    container_name: kafka-1
+    hostname: kafka-1
+    restart: unless-stopped
+    networks:
+      - bigdata
+    ports:
+      - "29092:9092"
+    environment: &kafka-env
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT,CONTROLLER:PLAINTEXT"
+      KAFKA_LISTENERS: "PLAINTEXT://:19092,CONTROLLER://:9093,PLAINTEXT_HOST://:9092"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka-1:19092,PLAINTEXT_HOST://localhost:29092"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093"
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+      KAFKA_MIN_INSYNC_REPLICAS: 2
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_DIRS: "/tmp/kraft-combined-logs"
+      KAFKA_HEAP_OPTS: "-Xmx512M -Xms256M"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:19092 > /dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
+  kafka-2:
+    image: apache/kafka:3.9.0
+    container_name: kafka-2
+    hostname: kafka-2
+    restart: unless-stopped
+    networks:
+      - bigdata
+    ports:
+      - "39092:9092"
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka-2:19092,PLAINTEXT_HOST://localhost:39092"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:19092 > /dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
+  kafka-3:
+    image: apache/kafka:3.9.0
+    container_name: kafka-3
+    hostname: kafka-3
+    restart: unless-stopped
+    networks:
+      - bigdata
+    ports:
+      - "49092:9092"
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka-3:19092,PLAINTEXT_HOST://localhost:49092"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:19092 > /dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
+  # =====================================================
+  # KAFKA-INIT: crea los topics del proyecto y termina
+  # (cambia los nombres por los de tu modelo de negocio)
+  # =====================================================
+  kafka-init:
+    image: apache/kafka:3.9.0
+    container_name: kafka-init
+    networks:
+      - bigdata
+    depends_on:
+      kafka-1:
+        condition: service_healthy
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        for t in ride-requests ride-status vehicle-telemetry safety-events payments; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:19092 \
+            --create --if-not-exists --topic $$t \
+            --partitions 3 --replication-factor 3
+        done
+        echo "Topics creados:"
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:19092 --list
+
+  # =====================================================
+  # KAFKA UI  ->  http://localhost:8080
+  # =====================================================
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    restart: unless-stopped
+    networks:
+      - bigdata
+    ports:
+      - "8080:8080"
+    depends_on:
+      kafka-1:
+        condition: service_healthy
+    environment:
+      KAFKA_CLUSTERS_0_NAME: "cluster-kraft"
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: "kafka-1:19092,kafka-2:19092,kafka-3:19092"
+      DYNAMIC_CONFIG_ENABLED: "true"
+
+  # =====================================================
+  # POSTGRESQL (base de datos destino)
+  # Los .sql de ./postgres-init se ejecutan al crear el volumen
+  # =====================================================
+  postgres:
+    image: postgres:16
+    container_name: postgres
+    hostname: postgres
+    restart: unless-stopped
+    networks:
+      - bigdata
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: proyecto
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: postgres123
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin -d proyecto"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # =====================================================
+  # APACHE NIFI 2.6.0  ->  https://localhost:8443/nifi
+  # Kafka (desde NiFi):      kafka-1:19092,kafka-2:19092,kafka-3:19092
+  # PostgreSQL (desde NiFi): jdbc:postgresql://postgres:5432/proyecto
+  # Driver JDBC:             /opt/nifi/drivers/postgresql-42.7.8.jar
+  # =====================================================
+  nifi:
+    image: apache/nifi:2.6.0
+    container_name: nifi
+    hostname: nifi
+    user: root
+    restart: unless-stopped
+    networks:
+      - bigdata
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-1:
+        condition: service_healthy
+    ports:
+      - "8443:8443"
+    environment:
+      - NIFI_JVM_HEAP_INIT=1g
+      - NIFI_JVM_HEAP_MAX=2g
+      - NIFI_WEB_HTTPS_PORT=8443
+      - NIFI_WEB_PROXY_HOST=localhost:8443
+      - SINGLE_USER_CREDENTIALS_USERNAME=admin
+      - SINGLE_USER_CREDENTIALS_PASSWORD=SuperPassword12345
+    volumes:
+      - nifi_conf:/opt/nifi/nifi-current/conf
+      - nifi_data:/opt/nifi/nifi-current/database_repository
+      - nifi_flowfile:/opt/nifi/nifi-current/flowfile_repository
+      - nifi_content:/opt/nifi/nifi-current/content_repository
+      - nifi_provenance:/opt/nifi/nifi-current/provenance_repository
+      - ./errores:/opt/nifi/errores
+      - ./drivers:/opt/nifi/drivers
+    entrypoint: >
+      bash -c "
+      JDBC_DIR=/opt/nifi/drivers;
+      JDBC_JAR=$$JDBC_DIR/postgresql-42.7.8.jar;
+
+      mkdir -p $$JDBC_DIR /opt/nifi/errores;
+
+      if [ ! -s $$JDBC_JAR ]; then
+        echo 'Descargando driver JDBC de PostgreSQL...';
+        curl -fsSL --retry 3 -o $$JDBC_JAR https://repo.maven.apache.org/maven2/org/postgresql/postgresql/42.7.8/postgresql-42.7.8.jar;
+      fi;
+
+      chown -R nifi:nifi $$JDBC_DIR /opt/nifi/errores;
+      echo 'Driver JDBC PostgreSQL y permisos preparados.';
+
+      su nifi -c '/opt/nifi/scripts/start.sh'
+      "
+
+
+# =====================================================
+# RED DOCKER
+# =====================================================
+networks:
+  bigdata:
+    name: bigdata
+    driver: bridge
+
+
+# =====================================================
+# VOLUMENES PERSISTENTES
+# =====================================================
+volumes:
+  postgres_data:
+  nifi_conf:
+  nifi_data:
+  nifi_flowfile:
+  nifi_content:
+  nifi_provenance:
