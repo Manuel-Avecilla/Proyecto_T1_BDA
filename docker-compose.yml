@@ -204,6 +204,8 @@ services:
       fi;
 
       chown -R nifi:nifi $$JDBC_DIR /opt/nifi/errores;
+      chmod -R 777 /opt/nifi/errores;
+
       echo 'Driver JDBC PostgreSQL y permisos preparados.';
 
       su nifi -c '/opt/nifi/scripts/start.sh'
